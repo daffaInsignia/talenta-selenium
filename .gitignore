@@ -8,3 +8,5 @@ screenshots/
 cron.log
 chromedriver.log
 .claude/
+chrome-profile/
+.scheduler.lock

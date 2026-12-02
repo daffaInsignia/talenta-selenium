@@ -57,6 +57,23 @@ HEADLESS=false
 | `CLOCK_IN_TIME` | Jam clock in (HH:MM) | `09:00` |
 | `CLOCK_OUT_TIME` | Jam clock out (HH:MM) | `18:00` |
 | `HEADLESS` | Jalankan tanpa browser GUI | `false` |
+| `LATITUDE` / `LONGITUDE` | Override lokasi GPS | (kosong) |
+| `SKIP_WEEKENDS` | Jangan clock in/out di Sabtu & Minggu | `true` |
+
+## Login Pertama (Wajib, karena ada reCAPTCHA)
+
+Halaman login Mekari sekarang pakai reCAPTCHA, jadi bot tidak bisa login sendiri dari nol.
+Login manual sekali, session-nya disimpan di folder `chrome-profile/` dan dipakai ulang oleh bot:
+
+```bash
+python main.py login
+```
+
+Browser akan terbuka dengan email & password sudah terisi. Centang captcha, klik **Sign in**,
+tunggu sampai halaman Live Attendance muncul. Selesai.
+
+Kalau suatu saat session expired, `cron.log` akan menampilkan pesan
+`Login diblokir captcha. Jalankan python main.py login ...` — ulangi langkah di atas.
 
 ## Penggunaan
 
@@ -64,6 +81,7 @@ HEADLESS=false
 
 ```bash
 # Clock in
+python main.py login       # login manual (captcha), sekali saja
 python main.py clock_in
 
 # Clock out
@@ -94,7 +112,10 @@ chmod +x setup_cron.sh
 ./setup_cron.sh
 ```
 
-Keduanya akan menjadwalkan pengecekan setiap 5 menit.
+Keduanya akan menjadwalkan pengecekan setiap 15 menit. Di Windows, task menjalankan
+`venv\Scripts\pythonw.exe` langsung sehingga tidak ada jendela cmd yang muncul; output ditulis ke `cron.log`.
+
+Clock in hanya dilakukan setelah `CLOCK_IN_TIME`, clock out setelah `CLOCK_OUT_TIME`.
 
 ## Struktur Project
 
@@ -109,6 +130,7 @@ talenta-auto-login/
 ├── setup_cron.sh     # Setup crontab (Linux)
 ├── requirements.txt
 ├── .env.example
+├── chrome-profile/   # Session browser tersimpan (jangan di-commit)
 └── screenshots/      # Bukti screenshot otomatis
 ```
 

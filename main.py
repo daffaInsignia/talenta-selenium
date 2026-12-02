@@ -1,109 +1,113 @@
-import os
-import shutil
 import sys
-import tempfile
 import time
+from os import environ
+from pathlib import Path
+from urllib.parse import urlparse
 
 from dotenv import load_dotenv
-from os import environ
-
 from selenium import webdriver
+from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.remote.webelement import WebElement
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
-from selenium.common.exceptions import TimeoutException
+
+PROJECT_DIR = Path(__file__).resolve().parent
+PROFILE_DIR = PROJECT_DIR / "chrome-profile"
+SCREENSHOT_DIR = PROJECT_DIR / "screenshots"
+CHROMEDRIVER_LOG = PROJECT_DIR / "chromedriver.log"
 
 TALENTA_URL = "https://hr.talenta.co/live-attendance"
+TALENTA_HOST = "hr.talenta.co"
+TALENTA_ORIGIN = f"https://{TALENTA_HOST}"
+LOCATION_FAILED_TEXT = "Location detection failed"
 WAIT_TIMEOUT = 20
+MANUAL_LOGIN_TIMEOUT = 300
+
+EMAIL_FIELD = (By.ID, "user_email")
+PASSWORD_FIELD = (By.ID, "user_password")
+SIGNIN_BUTTON = (By.ID, "new-signin-button")
+CLOCK_BUTTON_XPATH = "//button[normalize-space()='{text}']"
+ANY_CLOCK_BUTTON = (By.XPATH, "//button[normalize-space()='Clock In' or normalize-space()='Clock Out']")
+
+HEADLESS_ARGS = [
+    "--headless=new",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-gpu",
+    "--disable-extensions",
+    "--remote-debugging-pipe",
+    "--window-size=1920,1080",
+]
+
+
+class SessionExpiredError(Exception):
+    """Talenta session is gone and login is blocked by captcha; needs `python main.py login`."""
 
 
 def load_config() -> dict[str, str]:
-    load_dotenv()
-    required = ["TALENTA_EMAIL", "TALENTA_PASSWORD"]
+    load_dotenv(PROJECT_DIR / ".env")
     config: dict[str, str] = {}
-    for key in required:
+    for key in ("TALENTA_EMAIL", "TALENTA_PASSWORD"):
         val = environ.get(key, "")
         if not val:
             print(f"Error: {key} harus diisi di .env")
             sys.exit(1)
         config[key] = val
-    config["CLOCK_IN_TIME"] = environ.get("CLOCK_IN_TIME", "09:00")
-    config["CLOCK_OUT_TIME"] = environ.get("CLOCK_OUT_TIME", "18:00")
     config["LATITUDE"] = environ.get("LATITUDE", "")
     config["LONGITUDE"] = environ.get("LONGITUDE", "")
     return config
 
 
-def create_driver() -> webdriver.Chrome:
-    options = Options()
-    is_headless = environ.get("HEADLESS", "").lower() in ("1", "true", "yes")
-    temp_dir = None
+def is_headless() -> bool:
+    return environ.get("HEADLESS", "").lower() in ("1", "true", "yes")
 
-    if is_headless:
-        options.add_argument("--headless=new")
-        options.add_argument("--no-sandbox")
-        options.add_argument("--disable-dev-shm-usage")
-        options.add_argument("--disable-gpu")
-        options.add_argument("--disable-gpu-sandbox")
-        options.add_argument("--disable-setuid-sandbox")
-        options.add_argument("--disable-extensions")
-        options.add_argument("--disable-software-rasterizer")
-        options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_argument("--remote-debugging-pipe")
-        options.add_argument("--window-size=1920,1080")
-        
-        # Use a generic but modern user agent
-        options.add_argument(
-            "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) "
-            "Chrome/130.0.0.0 Safari/537.36"
-        )
-        
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        temp_dir = tempfile.mkdtemp(prefix="talenta-chrome-")
-        options.add_argument(f"--user-data-dir={temp_dir}")
+
+def create_driver(headless: bool) -> webdriver.Chrome:
+    """Chrome with a persistent profile so the Talenta session survives between runs."""
+    options = Options()
+    options.add_argument(f"--user-data-dir={PROFILE_DIR}")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option("prefs", {
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+    })
+    if headless:
+        for arg in HEADLESS_ARGS:
+            options.add_argument(arg)
     else:
         options.add_argument("--start-maximized")
-        options.add_argument("--disable-blink-features=AutomationControlled")
-        options.add_experimental_option("excludeSwitches", ["enable-automation"])
-        options.add_experimental_option("prefs", {
-            "credentials_enable_service": False,
-            "profile.password_manager_enabled": False,
-        })
 
-    log_path = os.path.join(os.path.dirname(__file__), "chromedriver.log")
-    service = Service(log_output=log_path)
-    
-    try:
-        driver = webdriver.Chrome(service=service, options=options)
-        if is_headless:
-            driver._temp_profile_dir = temp_dir
-            driver.execute_cdp_cmd(
-                "Page.addScriptToEvaluateOnNewDocument",
-                {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"},
-            )
-        return driver
-    except Exception as e:
-        print(f"[driver] Failed to initialize: {e}", flush=True)
-        if temp_dir and os.path.exists(temp_dir):
-            shutil.rmtree(temp_dir, ignore_errors=True)
-        raise
+    service = Service(log_output=str(CHROMEDRIVER_LOG))
+    driver = webdriver.Chrome(service=service, options=options)
+    driver.execute_cdp_cmd(
+        "Page.addScriptToEvaluateOnNewDocument",
+        {"source": "Object.defineProperty(navigator, 'webdriver', {get: () => undefined})"},
+    )
+    if headless:
+        # Keep the real Chrome version so the UA matches the one used during manual login.
+        user_agent = driver.execute_script("return navigator.userAgent").replace("HeadlessChrome", "Chrome")
+        driver.execute_cdp_cmd("Network.setUserAgentOverride", {"userAgent": user_agent})
+    return driver
 
 
 def set_geolocation(driver: webdriver.Chrome, lat: str, lng: str) -> None:
+    """Always allow location for Talenta; override coordinates when LATITUDE/LONGITUDE are set."""
+    driver.execute_cdp_cmd("Browser.grantPermissions", {
+        "origin": TALENTA_ORIGIN,
+        "permissions": ["geolocation"],
+    })
     if not lat or not lng:
+        print("[geo] LATITUDE/LONGITUDE kosong, pakai lokasi asli device (sering gagal di headless)", flush=True)
         return
-    params = {
+    driver.execute_cdp_cmd("Emulation.setGeolocationOverride", {
         "latitude": float(lat),
         "longitude": float(lng),
         "accuracy": 100,
-    }
-    driver.execute_cdp_cmd("Emulation.setGeolocationOverride", params)
-    driver.execute_cdp_cmd("Browser.grantPermissions", {
-        "permissions": ["geolocation"],
     })
     print(f"[geo] Location set to {lat}, {lng}", flush=True)
 
@@ -133,100 +137,162 @@ def dismiss_popups(driver: webdriver.Chrome) -> None:
         pass
 
 
-def login(driver: webdriver.Chrome, email: str, password: str) -> None:
-    print("[login] Opening Talenta...", flush=True)
-    driver.get(TALENTA_URL)
+def fill_credentials(driver: webdriver.Chrome, email: str, password: str) -> None:
     wait = WebDriverWait(driver, WAIT_TIMEOUT)
-
-    email_field = wait.until(EC.presence_of_element_located((By.ID, "user_email")))
+    email_field = wait.until(EC.presence_of_element_located(EMAIL_FIELD))
     email_field.clear()
     email_field.send_keys(email)
-
-    password_field = wait.until(EC.presence_of_element_located((By.ID, "user_password")))
+    password_field = wait.until(EC.presence_of_element_located(PASSWORD_FIELD))
     password_field.clear()
     password_field.send_keys(password)
 
-    login_btn = wait.until(EC.element_to_be_clickable((By.ID, "new-signin-button")))
-    driver.execute_script("arguments[0].click();", login_btn)
-    print("[login] Credentials submitted, waiting for redirect...", flush=True)
 
-    WebDriverWait(driver, 30).until(EC.url_contains("hr.talenta.co"))
+def wait_for_attendance_or_login(driver: webdriver.Chrome) -> WebElement:
+    """Returns whichever shows up first: a clock button (logged in) or the email field (logged out)."""
+    return WebDriverWait(driver, WAIT_TIMEOUT).until(
+        EC.any_of(
+            EC.presence_of_element_located(ANY_CLOCK_BUTTON),
+            EC.presence_of_element_located(EMAIL_FIELD),
+        )
+    )
+
+
+def is_on_talenta(driver: webdriver.Chrome) -> bool:
+    return urlparse(driver.current_url).hostname == TALENTA_HOST
+
+
+def ensure_logged_in(driver: webdriver.Chrome, email: str, password: str) -> None:
+    print("[login] Opening Talenta...", flush=True)
+    driver.get(TALENTA_URL)
+    found = wait_for_attendance_or_login(driver)
+    if found.tag_name == "button":
+        print("[login] Session still valid", flush=True)
+        return
+
+    print("[login] Session expired, trying credential login...", flush=True)
+    fill_credentials(driver, email, password)
+    signin_btn = driver.find_element(*SIGNIN_BUTTON)
+    if not signin_btn.is_enabled():
+        raise SessionExpiredError(
+            "Login diblokir captcha. Jalankan `python main.py login` untuk login manual sekali."
+        )
+    driver.execute_script("arguments[0].click();", signin_btn)
+    try:
+        WebDriverWait(driver, 30).until(is_on_talenta)
+    except TimeoutException as e:
+        raise SessionExpiredError(
+            "Login tidak redirect (kemungkinan captcha). Jalankan `python main.py login`."
+        ) from e
     print(f"[login] Logged in -> {driver.current_url}", flush=True)
-
-    dismiss_popups(driver)
 
 
 def navigate_to_live_attendance(driver: webdriver.Chrome) -> None:
-    driver.get(TALENTA_URL)
+    if "/live-attendance" not in driver.current_url:
+        driver.get(TALENTA_URL)
     WebDriverWait(driver, WAIT_TIMEOUT).until(EC.url_contains("/live-attendance"))
     time.sleep(3)
     dismiss_popups(driver)
     print(f"[nav] Live attendance loaded: {driver.current_url}", flush=True)
 
 
+def save_screenshot(driver: webdriver.Chrome, name: str) -> None:
+    path = SCREENSHOT_DIR / f"{name}.png"
+    try:
+        driver.save_screenshot(str(path))
+        print(f"[screenshot] {path}", flush=True)
+    except Exception as e:
+        print(f"[screenshot] Failed: {first_line(e)}", flush=True)
+
+
 def click_clock_button(driver: webdriver.Chrome, action: str) -> bool:
     """Click 'Clock In' or 'Clock Out' button. Returns True if successful."""
     button_text = "Clock In" if action == "clock_in" else "Clock Out"
-    wait = WebDriverWait(driver, WAIT_TIMEOUT)
-
     try:
-        btn = wait.until(
-            EC.presence_of_element_located(
-                (By.XPATH, f"//button[normalize-space()='{button_text}']")
-            )
+        btn = WebDriverWait(driver, WAIT_TIMEOUT).until(
+            EC.presence_of_element_located((By.XPATH, CLOCK_BUTTON_XPATH.format(text=button_text)))
         )
-        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
-        time.sleep(1)
-        driver.execute_script("arguments[0].click();", btn)
-        print(f"[clock] Clicked '{button_text}'", flush=True)
-        time.sleep(3)
-
-        driver.save_screenshot(f"screenshots/after_{action}.png")
-        print(f"[clock] Screenshot saved: screenshots/after_{action}.png", flush=True)
-        return True
     except TimeoutException:
-        print(f"[clock] Button '{button_text}' not found or not clickable", flush=True)
-        driver.save_screenshot(f"screenshots/fail_{action}.png")
+        if LOCATION_FAILED_TEXT in driver.page_source:
+            print("[clock] Talenta gagal deteksi lokasi. Isi LATITUDE & LONGITUDE di .env", flush=True)
+        else:
+            print(f"[clock] Button '{button_text}' not found", flush=True)
+        save_screenshot(driver, f"fail_{action}")
         return False
+
+    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+    time.sleep(1)
+    driver.execute_script("arguments[0].click();", btn)
+    print(f"[clock] Clicked '{button_text}'", flush=True)
+    time.sleep(3)
+    save_screenshot(driver, f"after_{action}")
+    return True
+
+
+def first_line(e: BaseException) -> str:
+    """Selenium messages carry long native stack traces; keep only the useful part."""
+    lines = str(e).strip().splitlines()
+    return lines[0] if lines else type(e).__name__
 
 
 def perform_attendance(action: str) -> bool:
-    """Full flow: login -> navigate -> click clock button. Returns True if successful."""
+    """Full flow: login (reusing session) -> navigate -> click clock button. Returns True if successful."""
     config = load_config()
+    SCREENSHOT_DIR.mkdir(exist_ok=True)
     driver = None
     try:
-        driver = create_driver()
+        driver = create_driver(is_headless())
         set_geolocation(driver, config["LATITUDE"], config["LONGITUDE"])
-        login(driver, config["TALENTA_EMAIL"], config["TALENTA_PASSWORD"])
+        ensure_logged_in(driver, config["TALENTA_EMAIL"], config["TALENTA_PASSWORD"])
         navigate_to_live_attendance(driver)
         return click_clock_button(driver, action)
+    except SessionExpiredError as e:
+        print(f"[login] {e}", flush=True)
+        return False
     except Exception as e:
-        print(f"[error] {type(e).__name__}: {e}", flush=True)
+        print(f"[error] {type(e).__name__}: {first_line(e)}", flush=True)
         if driver:
-            try:
-                driver.save_screenshot(f"screenshots/error_{action}.png")
-            except Exception:
-                pass
+            save_screenshot(driver, f"error_{action}")
         return False
     finally:
         if driver:
-            temp_dir = getattr(driver, "_temp_profile_dir", None)
             try:
                 driver.quit()
             except Exception:
                 pass
-            if temp_dir and os.path.exists(temp_dir):
-                shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def manual_login() -> bool:
+    """Open a visible browser, prefill credentials, and let the user solve the captcha once."""
+    config = load_config()
+    driver = create_driver(headless=False)
+    try:
+        driver.get(TALENTA_URL)
+        if wait_for_attendance_or_login(driver).tag_name == "button":
+            print("[login] Sudah login, session masih valid.", flush=True)
+            return True
+        fill_credentials(driver, config["TALENTA_EMAIL"], config["TALENTA_PASSWORD"])
+        print(
+            f"[login] Selesaikan captcha lalu klik Sign in di browser "
+            f"(menunggu maks {MANUAL_LOGIN_TIMEOUT // 60} menit)...",
+            flush=True,
+        )
+        WebDriverWait(driver, MANUAL_LOGIN_TIMEOUT).until(is_on_talenta)
+        driver.get(TALENTA_URL)
+        WebDriverWait(driver, WAIT_TIMEOUT).until(EC.presence_of_element_located(ANY_CLOCK_BUTTON))
+        print("[login] Berhasil! Session tersimpan di chrome-profile/.", flush=True)
+        return True
+    except TimeoutException:
+        print("[login] Timeout menunggu login manual.", flush=True)
+        return False
+    finally:
+        driver.quit()
 
 
 if __name__ == "__main__":
-    import os
-    os.makedirs("screenshots", exist_ok=True)
-
     action = sys.argv[1] if len(sys.argv) > 1 else "clock_in"
+    if action == "login":
+        sys.exit(0 if manual_login() else 1)
     if action not in ("clock_in", "clock_out"):
-        print(f"Usage: python main.py [clock_in|clock_out]")
+        print("Usage: python main.py [login|clock_in|clock_out]")
         sys.exit(1)
-
-    success = perform_attendance(action)
-    sys.exit(0 if success else 1)
+    sys.exit(0 if perform_attendance(action) else 1)
